@@ -57,6 +57,8 @@ def _technical_score(history, ticker):
     if history.empty:
         return None, "تاریخچه قیمت موجود نیست"
     try:
+        if "ticker" in history and not (history["ticker"].map(normalise_text) == normalise_text(ticker)).any():
+            return None, "تاریخچه قیمت این نماد موجود نیست"
         d = analyze_history(history, ticker)
         if len(d) < 30:
             return None, "حداقل ۳۰ کندل برای تحلیل تکنیکال لازم است"

@@ -3,7 +3,8 @@ import pandas as pd
 import plotly.express as px
 from iran_stock_ai.market import fetch_market_watch
 from iran_stock_ai.analysis import build_hybrid_scan, analyze_history
-from iran_stock_ai.io_utils import read_csv_safely, prepare_market
+from iran_stock_ai.io_utils import read_csv_safely, prepare_market, normalise_text
+from iran_stock_ai.history import fetch_histories, merge_histories
 
 st.set_page_config(page_title="Iran Stock AI", page_icon="📈", layout="wide")
 st.markdown("""
@@ -23,7 +24,7 @@ with st.sidebar:
     st.caption("واحد قیمت و ارزش در خروجی خام TSETMC ریال است؛ برای نمایش تومان بر ۱۰ تقسیم می‌شود.")
     st.divider()
     st.subheader("ورودی‌های تکمیلی")
-    hist_file = st.file_uploader("تاریخچه قیمت CSV (اختیاری)", type=["csv"])
+    hist_file = st.file_uploader("تاریخچه قیمت CSV (اختیاری؛ دریافت خودکار هم در صفحه اصلی هست)", type=["csv"])
     fundamental_file = st.file_uploader("اطلاعات بنیادی CSV (اختیاری)", type=["csv"])
     st.caption("برای سیگنال ترکیبی معتبر، تاریخچه قیمت و داده بنیادی و جریان حقیقی/حقوقی باید تکمیل شود.")
 
@@ -75,11 +76,53 @@ if not market_df.empty:
             st.plotly_chart(px.bar(chart_df, x="ticker", y="change_pct", color="change_pct",
                                    title="درصد تغییر ۱۵ نماد با بیشترین ارزش معامله"), use_container_width=True)
 
+    def _symbols_for(tickers):
+        """(ticker, ins_code) pairs; ins_code is None when the market data has no code column."""
+        codes = market_df.set_index("ticker")["ins_code"].to_dict() if "ins_code" in market_df else {}
+        return [(t, str(codes[t]) if pd.notna(codes.get(t)) else None) for t in tickers]
+
+    def _fetch_into_session(symbols, adjusted):
+        bar = st.progress(0.0, text="در حال دریافت تاریخچه از TSETMC...")
+        fetched, fetch_errors = fetch_histories(
+            symbols, adjusted=adjusted,
+            progress=lambda done, total: bar.progress(done / total, text=f"دریافت تاریخچه: {done} از {total} نماد"))
+        bar.empty()
+        old = st.session_state.get("fetched_history", pd.DataFrame())
+        if not old.empty and not fetched.empty:
+            old = old[~old["ticker"].isin(fetched["ticker"].unique())]
+        st.session_state["fetched_history"] = pd.concat([old, fetched], ignore_index=True)
+        st.session_state["history_errors"] = fetch_errors
+        st.session_state.pop("scan_df", None)  # scan must be rerun with the new history
+        return fetched
+
+    st.subheader("تاریخچه قیمت")
+    st.caption("تاریخچه روزانه (حداکثر ۴۰۰ روز آخر) از TSETMC دریافت می‌شود. "
+               "قیمت تعدیل‌شده، اثر افزایش سرمایه و سود نقدی را از قیمت‌های گذشته حذف می‌کند تا اندیکاتورها جهش کاذب نداشته باشند.")
+    h1, h2 = st.columns([2, 1])
+    ranked = market_df.sort_values("value_irr", ascending=False) if "value_irr" in market_df else market_df
+    all_tickers = ranked["ticker"].dropna().astype(str).unique().tolist() if "ticker" in ranked else []
+    max_n = max(1, min(500, len(all_tickers)))
+    top_n = h1.slider("تعداد نمادها (به ترتیب بیشترین ارزش معامله)", 1, max_n, min(50, max_n))
+    adjusted = h2.checkbox("قیمت تعدیل‌شده", value=True)
+    if st.button("دریافت خودکار تاریخچه از TSETMC", key="fetch_history") and all_tickers:
+        fetched = _fetch_into_session(_symbols_for(all_tickers[:top_n]), adjusted)
+        st.success(f"تاریخچه {fetched['ticker'].nunique() if not fetched.empty else 0} نماد دریافت شد.")
+    fetched_history = st.session_state.get("fetched_history", pd.DataFrame())
+    history_errors = st.session_state.get("history_errors", {})
+    if history_errors:
+        with st.expander(f"{len(history_errors)} نماد دریافت نشد"):
+            st.dataframe(pd.DataFrame({"نماد": list(history_errors), "خطا": list(history_errors.values())}),
+                         hide_index=True, use_container_width=True)
+    if not fetched_history.empty:
+        st.caption(f"تاریخچه موجود: {fetched_history['ticker'].nunique():,} نماد، {len(fetched_history):,} کندل. "
+                   "اگر فایل تاریخچه هم بارگذاری کنید، برای نمادهای مشترک داده فایل استفاده می‌شود.")
+        st.download_button("دانلود تاریخچه دریافت‌شده CSV", fetched_history.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="iran_stock_ai_history.csv", mime="text/csv")
+
     st.subheader("اسکنر بازار")
-    history_df = pd.DataFrame()
     fundamental_df = pd.DataFrame()
-    if hist_file:
-        history_df = read_csv_safely(hist_file)
+    uploaded_history = read_csv_safely(hist_file) if hist_file else pd.DataFrame()
+    history_df = merge_histories(fetched_history, uploaded_history)
     if fundamental_file:
         fundamental_df = read_csv_safely(fundamental_file)
     if st.button("اجرای موتور تحلیل ترکیبی", type="primary", key="scan"):
@@ -104,9 +147,18 @@ if not market_df.empty:
     st.subheader("جزئیات یک نماد")
     tickers = market_df["ticker"].dropna().astype(str).unique().tolist() if "ticker" in market_df else []
     selected = st.selectbox("نماد", sorted(tickers)[:5000]) if tickers else None
-    if selected and not history_df.empty:
+    has_history = (selected is not None and not history_df.empty
+                   and (history_df["ticker"].map(normalise_text) == selected).any())
+    if selected and not has_history:
+        st.caption("برای این نماد تاریخچه‌ای موجود نیست.")
+        if st.button("دریافت تاریخچه همین نماد", key="fetch_one"):
+            _fetch_into_session(_symbols_for([selected]), adjusted)
+            st.rerun()
+    if selected and has_history:
         try:
             detail = analyze_history(history_df, selected)
+            st.plotly_chart(px.line(detail.tail(250), x="date", y=["close", "ema20", "ema50"],
+                                    title=f"قیمت پایانی و میانگین‌های متحرک {selected}"), use_container_width=True)
             st.write(detail.tail(80))
         except Exception as e:
             st.warning(f"تحلیل تاریخچه ممکن نشد: {e}")
