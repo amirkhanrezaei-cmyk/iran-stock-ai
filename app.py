@@ -3,7 +3,7 @@ import pandas as pd
 import plotly.express as px
 from iran_stock_ai.market import fetch_market_watch
 from iran_stock_ai.analysis import build_hybrid_scan, analyze_history
-from iran_stock_ai.io_utils import read_csv_safely
+from iran_stock_ai.io_utils import read_csv_safely, prepare_market
 
 st.set_page_config(page_title="Iran Stock AI", page_icon="📈", layout="wide")
 st.markdown("""
@@ -35,8 +35,9 @@ if source_mode == "دریافت آنلاین TSETMC":
     if st.button("دریافت/به‌روزرسانی کل بازار", type="primary"):
         with st.spinner("در حال دریافت داده بازار از TSETMC..."):
             try:
-                market_df = fetch_market_watch()
+                market_df = prepare_market(fetch_market_watch())
                 st.session_state["market_df"] = market_df
+                st.session_state.pop("scan_df", None)  # previous scan belongs to old data
                 st.session_state["market_source_time"] = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
             except Exception as e:
                 st.error(f"اتصال بازار ناموفق بود: {e}")
@@ -50,7 +51,10 @@ else:
     uploaded_market = st.file_uploader("فایل بازار CSV", type=["csv"], key="market_csv")
     if uploaded_market:
         try:
-            market_df = read_csv_safely(uploaded_market)
+            market_df = prepare_market(read_csv_safely(uploaded_market))
+            if st.session_state.get("market_file_id") != uploaded_market.file_id:
+                st.session_state["market_file_id"] = uploaded_market.file_id
+                st.session_state.pop("scan_df", None)  # previous scan belongs to old data
             st.session_state["market_df"] = market_df
             st.success(f"{len(market_df):,} ردیف بارگذاری شد.")
         except Exception as e:
@@ -65,8 +69,8 @@ if not market_df.empty:
     c3.metric("نمادهای منفی", f"{(market_df['change_pct'] < 0).sum():,}" if "change_pct" in market_df else "—")
     c4.metric("ارزش معاملات (میلیارد تومان)", f"{market_df['value_irr'].fillna(0).sum()/10/1e9:,.1f}" if "value_irr" in market_df else "—")
 
-    if "change_pct" in market_df:
-        chart_df = market_df.dropna(subset=["change_pct"]).nlargest(15, "value_irr")
+    if "change_pct" in market_df and "value_irr" in market_df:
+        chart_df = market_df.dropna(subset=["change_pct", "value_irr"]).nlargest(15, "value_irr")
         if not chart_df.empty:
             st.plotly_chart(px.bar(chart_df, x="ticker", y="change_pct", color="change_pct",
                                    title="درصد تغییر ۱۵ نماد با بیشترین ارزش معامله"), use_container_width=True)

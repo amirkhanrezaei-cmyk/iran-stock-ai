@@ -1,19 +1,28 @@
 import numpy as np
 import pandas as pd
 
+from .io_utils import normalise_text, normalise_tickers, prepare_market
+
+SCAN_COLUMNS = ["ticker", "name", "last_price_toman", "change_pct", "hybrid_score",
+                "data_completeness", "signal", "reason", "smart_money_status", "sector_status"]
+
 def _rsi(s, period=14):
     d = s.diff()
     gain = d.clip(lower=0).ewm(alpha=1/period, adjust=False).mean()
     loss = (-d.clip(upper=0)).ewm(alpha=1/period, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
-    return 100 - 100/(1+rs)
+    rsi = 100 - 100/(1+rs)
+    # No losses in the window: RSI is 100 (or neutral 50 when there was no movement at all).
+    rsi = rsi.mask(loss.eq(0) & gain.gt(0), 100.0)
+    rsi = rsi.mask(loss.eq(0) & gain.eq(0), 50.0)
+    return rsi
 
 def analyze_history(history: pd.DataFrame, ticker: str) -> pd.DataFrame:
     required = {"ticker","date","open","high","low","close","volume"}
     missing = required - set(history.columns)
     if missing:
         raise ValueError("ستون‌های تاریخچه ناقص است: " + ", ".join(sorted(missing)))
-    d = history[history["ticker"].astype(str).str.strip() == str(ticker).strip()].copy()
+    d = history[history["ticker"].map(normalise_text) == normalise_text(ticker)].copy()
     if d.empty:
         raise ValueError("برای این نماد تاریخچه‌ای وجود ندارد.")
     d["date"] = pd.to_datetime(d["date"], errors="coerce")
@@ -53,6 +62,7 @@ def _technical_score(history, ticker):
         if pd.notna(x.rsi14):
             if 50 <= x.rsi14 <= 68: score += 8; reasons.append("RSI در محدوده مومنتوم مناسب")
             elif 42 <= x.rsi14 < 50: score += 4
+            elif 68 < x.rsi14 <= 75: score += 4; reasons.append("مومنتوم قوی، نزدیک اشباع خرید")
             elif x.rsi14 > 75: score += 2; reasons.append("ریسک اشباع خرید")
             else: score += 1
         if x.macd > x.macd_signal:
@@ -85,9 +95,23 @@ def _fundamental_score(row):
         used += 1; score += 2 if row["operating_cashflow"] > 0 else 0
     return min(score,20), f"داده بنیادی برای {used} شاخص"
 
+def _market_scores(market: pd.DataFrame) -> pd.Series:
+    """Market context (max 5): 3 points from market breadth + 2 points for beating the market average."""
+    change = pd.to_numeric(market["change_pct"], errors="coerce") if "change_pct" in market else pd.Series(np.nan, index=market.index)
+    valid = change.dropna()
+    if valid.empty:
+        return pd.Series(np.nan, index=market.index)
+    breadth_pts = 3 * (valid > 0).mean()
+    relative_pts = np.where(change > valid.mean(), 2.0, 0.0)
+    return pd.Series(breadth_pts + relative_pts, index=market.index).where(change.notna())
+
+
 def build_hybrid_scan(market, history=None, fundamentals=None):
-    history = history if history is not None else pd.DataFrame()
-    fundamentals = fundamentals if fundamentals is not None else pd.DataFrame()
+    if market is None or market.empty:
+        return pd.DataFrame(columns=SCAN_COLUMNS)
+    market = prepare_market(market).reset_index(drop=True)
+    history = normalise_tickers(history) if history is not None else pd.DataFrame()
+    fundamentals = normalise_tickers(fundamentals) if fundamentals is not None else pd.DataFrame()
     f = fundamentals.copy()
     if not f.empty:
         if "ticker" not in f.columns:
@@ -96,19 +120,19 @@ def build_hybrid_scan(market, history=None, fundamentals=None):
             if c in f:
                 f[c] = pd.to_numeric(f[c], errors="coerce")
         f = f.drop_duplicates("ticker").set_index("ticker")
+    # Liquidity (10): only relative to the scanned universe; not an absolute liquidity guarantee.
+    values = pd.to_numeric(market["value_irr"], errors="coerce") if "value_irr" in market else pd.Series(np.nan, index=market.index)
+    liquidity = 10 * values.rank(pct=True)
+    # Market context (5): breadth + relative strength; still not a full market-regime model.
+    market_scores = _market_scores(market)
     out = []
-    for _, m in market.iterrows():
-        ticker = str(m.get("ticker",""))
+    for idx, m in market.iterrows():
+        ticker = normalise_text(m.get("ticker", ""))
         ts, tr = _technical_score(history, ticker)
         fr = f.loc[ticker].to_dict() if not f.empty and ticker in f.index else {}
         fs, freason = _fundamental_score(fr)
-        # Liquidity (10): only relative to the scanned universe; not an absolute liquidity guarantee.
-        val = pd.to_numeric(m.get("value_irr"), errors="coerce")
-        values = pd.to_numeric(market.get("value_irr"), errors="coerce")
-        liq = 10 * (values.rank(pct=True).loc[m.name] if pd.notna(val) and len(values) else np.nan)
-        # Market context (5): provisional breadth proxy; explicitly not a full market-regime model.
-        breadth = pd.to_numeric(market.get("change_pct"), errors="coerce").mean()
-        ms = 3 if pd.notna(m.get("change_pct")) and m.get("change_pct") > 0 else (1 if pd.notna(m.get("change_pct")) else None)
+        liq = liquidity.loc[idx]
+        ms = market_scores.loc[idx]
         components = [("technical",ts,30),("fundamental",fs,20),("liquidity",liq,10),("market",ms,5)]
         available = [(v,w) for _,v,w in components if v is not None and pd.notna(v)]
         possible = sum(w for _,v,w in components if v is not None and pd.notna(v))
@@ -136,4 +160,4 @@ def build_hybrid_scan(market, history=None, fundamentals=None):
             "smart_money_status": "در انتظار اتصال داده حقیقی/حقوقی",
             "sector_status": "در انتظار طبقه‌بندی صنعت"
         })
-    return pd.DataFrame(out).sort_values(["hybrid_score","data_completeness"], ascending=False, na_position="last")
+    return pd.DataFrame(out, columns=SCAN_COLUMNS).sort_values(["hybrid_score","data_completeness"], ascending=False, na_position="last")

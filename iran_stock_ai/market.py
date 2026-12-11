@@ -1,6 +1,8 @@
 import requests
 import pandas as pd
 
+from .io_utils import normalise_text
+
 URL = "https://old.tsetmc.com/tsev2/data/MarketWatchInit.aspx?h=0&r=0"
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
@@ -15,7 +17,7 @@ def _to_float(x):
         return None
 
 def _normalise(s):
-    return str(s or "").replace("ي", "ی").replace("ك", "ک").strip()
+    return normalise_text(s)
 
 def parse_market_watch(payload: str) -> pd.DataFrame:
     parts = payload.split("@")
