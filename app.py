@@ -90,11 +90,14 @@ if not market_df.empty:
             st.error(f"خطا در موتور تحلیل: {e}")
     scan = st.session_state.get("scan_df", pd.DataFrame())
     if not scan.empty:
-        view_cols = [c for c in ["ticker","name","last_price_toman","change_pct","hybrid_score","data_completeness","signal","reason"] if c in scan]
+        view_cols = [c for c in ["ticker","name","last_price_toman","change_pct","hybrid_score","data_completeness","implemented_coverage","signal","reason"] if c in scan]
         st.dataframe(scan[view_cols], use_container_width=True, hide_index=True)
         st.download_button("دانلود خروجی اسکن CSV", scan.to_csv(index=False).encode("utf-8-sig"),
                            file_name="iran_stock_ai_scan.csv", mime="text/csv")
-        st.caption("سیگنال خرید/فروش فقط در صورت تکمیل حداقل ۷۰٪ داده‌ها و عبور از قواعد تأیید صادر می‌شود؛ امتیاز به‌تنهایی احتمال سود نیست.")
+        st.caption("امتیاز ترکیبی (۰ تا ۱۰۰) = درصد امتیاز کسب‌شده از ابعادی که داده دارند. "
+                   "«تکمیل داده» سهم داده موجود از کل مدل ۱۰۰ امتیازی است و تا اتصال پول هوشمند و صنعت حداکثر ۶۵٪ است. "
+                   "«پوشش ابعاد پیاده‌شده» سهم داده موجود از ۶۵ امتیاز فعلی است؛ پیام «بررسی خرید/خروج» فقط با پوشش حداقل ۷۰٪ صادر می‌شود. "
+                   "امتیاز به‌تنهایی احتمال سود نیست.")
     else:
         st.caption("پس از دریافت داده بازار و بارگذاری فایل‌های تکمیلی، دکمه اجرای موتور تحلیل را بزنید.")
 
@@ -114,7 +117,7 @@ else:
 
 with st.expander("تعریف امتیازدهی نسخه اول"):
     st.markdown("""
-    - تکنیکال: ۳۰ امتیاز (روند EMA، RSI، MACD و ATR)
+    - تکنیکال: ۳۰ امتیاز (روند EMA ۱۰، RSI ۸، MACD ۷، حجم ۳، نوسان ATR ۲)
     - جریان پول حقیقی/حقوقی: ۲۵ امتیاز (در این نسخه تا اتصال و اعتبارسنجی منبع، داده آن غیرفعال است)
     - بنیادی: ۲۰ امتیاز (از فایل ورودی؛ EPS، P/E، رشد فروش/سود، ROE و جریان نقد)
     - صنعت: ۱۰ امتیاز (در انتظار تکمیل طبقه‌بندی صنایع)

@@ -4,7 +4,17 @@ import pandas as pd
 from .io_utils import normalise_text, normalise_tickers, prepare_market
 
 SCAN_COLUMNS = ["ticker", "name", "last_price_toman", "change_pct", "hybrid_score",
-                "data_completeness", "signal", "reason", "smart_money_status", "sector_status"]
+                "data_completeness", "implemented_coverage", "signal", "reason",
+                "smart_money_status", "sector_status"]
+
+# Designed hybrid model (100 points). Smart money (25) and sector (10) are not implemented yet.
+DESIGN_WEIGHTS = {"technical": 30, "smart_money": 25, "fundamental": 20, "sector": 10, "liquidity": 10, "market": 5}
+IMPLEMENTED = ("technical", "fundamental", "liquidity", "market")
+IMPLEMENTED_TOTAL = sum(DESIGN_WEIGHTS[k] for k in IMPLEMENTED)  # 65
+MIN_IMPLEMENTED_COVERAGE = 70  # % of implemented points needed before any review signal
+# Thresholds on the 0-100 hybrid score (same cut-offs as the former 55/65 and 25/65).
+REVIEW_BUY_SCORE = 55 / 65 * 100   # ~84.6
+REVIEW_EXIT_SCORE = 25 / 65 * 100  # ~38.5
 
 def _rsi(s, period=14):
     d = s.diff()
@@ -66,11 +76,17 @@ def _technical_score(history, ticker):
             elif x.rsi14 > 75: score += 2; reasons.append("ریسک اشباع خرید")
             else: score += 1
         if x.macd > x.macd_signal:
-            score += 8; reasons.append("MACD مثبت")
+            score += 7; reasons.append("MACD مثبت")
         else:
             score += 2
+        # Technical budget (30): trend 10, RSI 8, MACD 7, volume 3, volatility (ATR) 2.
         if pd.notna(x.volume_ma20) and x.volume_ma20 > 0 and x.volume >= x.volume_ma20:
-            score += 4; reasons.append("حجم بالاتر از میانگین")
+            score += 3; reasons.append("حجم بالاتر از میانگین")
+        if pd.notna(x.atr14) and x.close > 0:
+            atr_pct = x.atr14 / x.close * 100
+            if atr_pct <= 3: score += 2; reasons.append(f"نوسان کنترل‌شده (ATR {atr_pct:.1f}٪)")
+            elif atr_pct <= 5: score += 1; reasons.append(f"نوسان متوسط (ATR {atr_pct:.1f}٪)")
+            else: reasons.append(f"نوسان بالا (ATR {atr_pct:.1f}٪)")
         return min(score,30), "، ".join(reasons)
     except Exception as e:
         return None, f"خطای تاریخچه: {e}"
@@ -133,18 +149,21 @@ def build_hybrid_scan(market, history=None, fundamentals=None):
         fs, freason = _fundamental_score(fr)
         liq = liquidity.loc[idx]
         ms = market_scores.loc[idx]
-        components = [("technical",ts,30),("fundamental",fs,20),("liquidity",liq,10),("market",ms,5)]
-        available = [(v,w) for _,v,w in components if v is not None and pd.notna(v)]
-        possible = sum(w for _,v,w in components if v is not None and pd.notna(v))
-        completeness = (possible / 65) * 100
-        score = (sum(v for v,w in available) / possible * 65) if possible else np.nan
-        # The 25-point smart-money + 10-point sector components are intentionally missing.
-        # Do not issue BUY/SELL while these required hybrid dimensions are unavailable.
+        values_by_dim = {"technical": ts, "fundamental": fs, "liquidity": liq, "market": ms}
+        available = {k: v for k, v in values_by_dim.items() if v is not None and pd.notna(v)}
+        possible = sum(DESIGN_WEIGHTS[k] for k in available)
+        # Share of the full 100-point design that has data (max 65 until smart money/sector exist).
+        completeness = possible / sum(DESIGN_WEIGHTS.values()) * 100
+        # Share of the implemented 65 points that has data; gates review signals.
+        coverage = possible / IMPLEMENTED_TOTAL * 100
+        # 0-100: points earned as a share of points that could be earned with the available data.
+        score = (sum(available.values()) / possible * 100) if possible else np.nan
+        # Smart money and sector are missing, so only "review" hints are issued, never BUY/SELL.
         signal = "داده ناکافی"
-        if completeness >= 70 and pd.notna(score):
-            if score >= 55 and ts is not None and fs is not None:
+        if coverage >= MIN_IMPLEMENTED_COVERAGE and pd.notna(score):
+            if score >= REVIEW_BUY_SCORE and ts is not None and fs is not None:
                 signal = "بررسی خرید"
-            elif score <= 25:
+            elif score <= REVIEW_EXIT_SCORE:
                 signal = "بررسی خروج"
             else:
                 signal = "انتظار"
@@ -155,6 +174,7 @@ def build_hybrid_scan(market, history=None, fundamentals=None):
             "change_pct": m.get("change_pct"),
             "hybrid_score": round(float(score),1) if pd.notna(score) else None,
             "data_completeness": round(float(completeness),1),
+            "implemented_coverage": round(float(coverage),1),
             "signal": signal,
             "reason": " | ".join(reasons),
             "smart_money_status": "در انتظار اتصال داده حقیقی/حقوقی",

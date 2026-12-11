@@ -3,7 +3,8 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from iran_stock_ai.analysis import _rsi, _market_scores, analyze_history, build_hybrid_scan
+from iran_stock_ai.analysis import (_rsi, _market_scores, _technical_score, analyze_history,
+                                    build_hybrid_scan)
 from iran_stock_ai.io_utils import normalise_text, prepare_market
 from iran_stock_ai.market import parse_market_watch
 
@@ -85,6 +86,42 @@ class TestHybridScan(unittest.TestCase):
         weak = _market_scores(pd.DataFrame({"change_pct": [-1.0, -2.0, np.nan]}))
         self.assertAlmostEqual(weak.iloc[0], 2.0)
         self.assertTrue(pd.isna(weak.iloc[2]))
+
+
+    def test_completeness_is_out_of_full_model(self):
+        market = pd.DataFrame({"ticker": ["A", "B"], "change_pct": [1.0, -1.0], "value_irr": [1e9, 2e9]})
+        fundamentals = pd.DataFrame({"ticker": ["A"], "eps": [10]})
+        history = make_history("A", list(range(100, 160)))
+        out = build_hybrid_scan(market, history, fundamentals).set_index("ticker")
+        # A has every implemented dimension: 65 of 100 designed points, 100% of implemented ones.
+        self.assertEqual(out.loc["A", "data_completeness"], 65.0)
+        self.assertEqual(out.loc["A", "implemented_coverage"], 100.0)
+        self.assertNotEqual(out.loc["A", "signal"], "داده ناکافی")
+        # B has only liquidity + market: 15 of 100, 23% of implemented -> no review signal.
+        self.assertEqual(out.loc["B", "data_completeness"], 15.0)
+        self.assertAlmostEqual(out.loc["B", "implemented_coverage"], 23.1)
+        self.assertEqual(out.loc["B", "signal"], "داده ناکافی")
+        self.assertTrue((out["hybrid_score"].dropna() <= 100).all())
+
+
+class TestAtrScoring(unittest.TestCase):
+    def _score(self, swing):
+        closes = list(np.linspace(100, 130, 60))
+        h = make_history("A", closes)
+        h["high"] = h["close"] + swing
+        h["low"] = h["close"] - swing
+        return _technical_score(h, "A")
+
+    def test_low_volatility_scores_higher(self):
+        calm_score, calm_reason = self._score(0.5)
+        wild_score, wild_reason = self._score(10)
+        self.assertEqual(calm_score - wild_score, 2)
+        self.assertIn("نوسان کنترل‌شده", calm_reason)
+        self.assertIn("نوسان بالا", wild_reason)
+
+    def test_technical_score_max_is_30(self):
+        score, _ = self._score(0.5)
+        self.assertLessEqual(score, 30)
 
 
 if __name__ == "__main__":
