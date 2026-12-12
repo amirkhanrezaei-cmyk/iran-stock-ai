@@ -1,3 +1,6 @@
+import hmac
+import os
+
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -14,6 +17,25 @@ html, body, [class*="css"] { direction: rtl; text-align: right; }
 div[data-testid="stMetric"] { direction: rtl; }
 </style>
 """, unsafe_allow_html=True)
+
+
+def _require_password():
+    """Optional login for network use: set the APP_PASSWORD environment variable to enable it."""
+    expected = os.environ.get("APP_PASSWORD", "")
+    if not expected or st.session_state.get("authenticated"):
+        return
+    st.title("📈 Iran Stock AI")
+    with st.form("login"):
+        entered = st.text_input("رمز ورود", type="password")
+        if st.form_submit_button("ورود", type="primary"):
+            if hmac.compare_digest(entered.encode(), expected.encode()):
+                st.session_state["authenticated"] = True
+                st.rerun()
+            st.error("رمز اشتباه است.")
+    st.stop()
+
+
+_require_password()
 
 st.title("📈 Iran Stock AI")
 st.caption("نسخه اجرایی اولیه | اسکن بورس و فرابورس | تحلیل ترکیبی | فقط تحلیل، بدون معامله خودکار")
